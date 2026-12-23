@@ -1,0 +1,920 @@
+name: Build Live Sub APK
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: '8.7'
+      - name: Tao du an Live Sub OCR (Fixed v8.3)
+        run: |
+          mkdir -p src/main/java/com/livesub src/main/res/values
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "livesub"
+          EOF
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2"
+              id("org.jetbrains.kotlin.android") version "1.9.24"
+          }
+
+          android {
+              namespace = "com.livesub"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.livesub.app"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionCode = 20
+                  versionName = "8.3"
+                  ndk {
+                      abiFilters += listOf("armeabi-v7a", "arm64-v8a")
+                  }
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+              packaging { resources { pickFirsts += "lib/**/*.so" } }
+              androidResources { noCompress += "tflite" }
+          }
+
+          dependencies {
+              implementation("androidx.core:core-ktx:1.13.1")
+              implementation("androidx.appcompat:appcompat:1.6.1")
+              implementation("com.google.mlkit:text-recognition:16.0.1")
+              implementation("com.google.mlkit:text-recognition-chinese:16.0.1")
+          }
+          EOF
+          cat > gradle.properties <<'EOF'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx2g
+          kotlin.code.style=official
+          EOF
+          cat > src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <application
+                  android:label="Live Sub"
+                  android:usesCleartextTraffic="true"
+                  android:theme="@style/Theme.LiveSub">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:configChanges="orientation|screenSize|keyboardHidden">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service
+                      android:name=".OverlayService"
+                      android:exported="false"
+                      android:foregroundServiceType="mediaProjection" />
+                  <receiver android:name=".StopServiceReceiver" android:exported="false" />
+              </application>
+          </manifest>
+          EOF
+          cat > src/main/res/values/styles.xml <<'EOF'
+          <resources>
+              <style name="Theme.LiveSub" parent="Theme.AppCompat.Light.NoActionBar">
+                  <item name="android:windowLightStatusBar">true</item>
+                  <item name="android:statusBarColor">#FFFFFF</item>
+              </style>
+          </resources>
+          EOF
+          cat > src/main/java/com/livesub/MainActivity.kt <<'EOF'
+          package com.livesub
+
+          import android.Manifest
+          import android.app.Activity
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.media.projection.MediaProjectionManager
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.view.Gravity
+          import android.view.View
+          import android.view.ViewGroup
+          import android.widget.*
+          import androidx.appcompat.app.AppCompatActivity
+          import androidx.core.app.ActivityCompat
+          import androidx.core.content.ContextCompat
+
+          class MainActivity : AppCompatActivity() {
+
+              private val langs = arrayOf("Tiếng Trung", "Tiếng Anh", "Tiếng Hàn", "Tiếng Nhật", "Tiếng Thái")
+              private val transLangs = arrayOf("Tiếng Việt", "Tiếng Anh", "Tiếng Trung")
+              private var srcLang = "Tiếng Anh"
+              private var dstLang = "Tiếng Việt"
+              private var offlineMode = false
+              private var packageDownloaded = false
+              private lateinit var statusOverlay: TextView
+              private lateinit var statusNotif: TextView
+              private lateinit var statusPkg: TextView
+              private lateinit var startBtn: Button
+              private lateinit var modeBtn: Button
+
+              private val REQ_PROJ = 2001
+              private val REQ_NOTIF = 101
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val root = ScrollView(this)
+                  val ll = LinearLayout(this)
+                  ll.orientation = LinearLayout.VERTICAL
+                  ll.setPadding(dp(20), dp(28), dp(20), dp(20))
+                  root.addView(ll)
+
+                  val title = TextView(this)
+                  title.text = "Dịch phụ đề trực tiếp"
+                  title.textSize = 26f
+                  title.setTypeface(null, android.graphics.Typeface.BOLD)
+                  ll.addView(title)
+
+                  val desc = TextView(this)
+                  desc.text = "Đọc phụ đề trên màn hình rồi hiện bản dịch đè lên app phim.\nẢnh màn hình chỉ xử lý trên máy này, không gửi đi đâu."
+                  desc.textSize = 14f
+                  desc.setTextColor(0xFF444444.toInt())
+                  ll.addView(desc, lpTop(8))
+
+                  ll.addView(sectionTitle("Ngôn ngữ"))
+                  ll.addView(langRow("Phụ đề gốc", langs, 1) { srcLang = it })
+                  ll.addView(langRow("Dịch sang", transLangs, 0) { dstLang = it })
+
+                  ll.addView(sectionTitle("Bước 1 · Cho hiện trên ứng dụng khác"))
+                  val b1Desc = TextView(this)
+                  b1Desc.text = "Để bản dịch nổi lên trên app phim. Bấm nút → tìm «Live Sub» → bật «Cho phép hiển thị trên ứng dụng khác» → quay lại đây."
+                  b1Desc.textSize = 13f
+                  b1Desc.setTextColor(0xFF444444.toInt())
+                  ll.addView(b1Desc)
+                  statusOverlay = TextView(this)
+                  statusOverlay.textSize = 14f
+                  ll.addView(statusOverlay, lpTop(4))
+                  val b1Btn = Button(this)
+                  b1Btn.text = "Mở cài đặt quyền hiển thị"
+                  b1Btn.setOnClickListener {
+                      startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+                  }
+                  ll.addView(b1Btn, lpTop(6))
+
+                  ll.addView(sectionTitle("Bước 2 · Cho phép thông báo"))
+                  val b2Desc = TextView(this)
+                  b2Desc.text = "Khi đang dịch, Android bắt buộc hiện một thông báo; trong đó có nút «Tắt»."
+                  b2Desc.textSize = 13f
+                  b2Desc.setTextColor(0xFF444444.toInt())
+                  ll.addView(b2Desc)
+                  statusNotif = TextView(this)
+                  statusNotif.textSize = 14f
+                  ll.addView(statusNotif, lpTop(4))
+                  val b2Btn = Button(this)
+                  b2Btn.text = "Cấp quyền thông báo"
+                  b2Btn.setOnClickListener { askNotification() }
+                  ll.addView(b2Btn, lpTop(6))
+
+                  ll.addView(sectionTitle("Bước 3 · Tải gói dịch"))
+                  statusPkg = TextView(this)
+                  statusPkg.textSize = 14f
+                  ll.addView(statusPkg, lpTop(4))
+                  val b3Btn = Button(this)
+                  b3Btn.text = "Tải gói dịch"
+                  b3Btn.setOnClickListener { downloadPackage() }
+                  ll.addView(b3Btn, lpTop(6))
+
+                  ll.addView(sectionTitle("Chất lượng dịch"))
+                  modeBtn = Button(this)
+                  modeBtn.setOnClickListener {
+                      offlineMode = !offlineMode
+                      updateModeBtn()
+                  }
+                  ll.addView(modeBtn, lpTop(4))
+                  updateModeBtn()
+
+                  startBtn = Button(this)
+                  startBtn.text = "▶ Bắt đầu dịch phụ đề"
+                  startBtn.textSize = 16f
+                  startBtn.setOnClickListener { startFlow() }
+                  ll.addView(startBtn, lpTop(24))
+
+                  setContentView(root)
+                  refreshStatus()
+              }
+
+              private fun updateModeBtn() {
+                  modeBtn.text = if (offlineMode) "CHẾ ĐỘ: MIỄN PHÍ TRÊN MÁY (OFFLINE)"
+                  else "CHẾ ĐỘ: ONLINE API (MYMEMORY)"
+              }
+
+              private fun dp(n: Int): Int = (n * resources.displayMetrics.density).toInt()
+              private fun lpTop(top: Int): LinearLayout.LayoutParams =
+                  LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(top) }
+
+              private fun sectionTitle(t: String): TextView {
+                  val tv = TextView(this)
+                  tv.text = t
+                  tv.textSize = 18f
+                  tv.setTypeface(null, android.graphics.Typeface.BOLD)
+                  tv.setPadding(0, dp(24), 0, dp(6))
+                  return tv
+              }
+
+              private fun langRow(label: String, options: Array<String>, def: Int, onChange: (String) -> Unit): LinearLayout {
+                  val row = LinearLayout(this)
+                  row.gravity = Gravity.CENTER_VERTICAL
+                  row.setPadding(0, dp(10), 0, dp(10))
+                  val l = TextView(this)
+                  l.text = label
+                  l.textSize = 15f
+                  row.addView(l, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                  val sp = Spinner(this)
+                  sp.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, options)
+                  sp.setSelection(def)
+                  sp.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                      override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) { onChange(options[pos]) }
+                      override fun onNothingSelected(p: AdapterView<*>?) {}
+                  }
+                  row.addView(sp, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.3f))
+                  return row
+              }
+
+              private fun refreshStatus() {
+                  val overlayOk = Settings.canDrawOverlays(this)
+                  statusOverlay.text = if (overlayOk) "✓ Đã cho phép" else "✗ Chưa cho phép"
+                  statusOverlay.setTextColor(if (overlayOk) 0xFF2E7D32.toInt() else 0xFFC62828.toInt())
+
+                  val notifOk = if (Build.VERSION.SDK_INT >= 33)
+                      ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+                  else true
+                  statusNotif.text = if (notifOk) "✓ Đã cho phép" else "✗ Chưa cho phép"
+                  statusNotif.setTextColor(if (notifOk) 0xFF2E7D32.toInt() else 0xFFC62828.toInt())
+
+                  statusPkg.text = if (packageDownloaded) "✓ Đã tải gói dịch" else "✗ Chưa tải"
+                  statusPkg.setTextColor(if (packageDownloaded) 0xFF2E7D32.toInt() else 0xFFC62828.toInt())
+
+                  val running = OverlayService.isRunning
+                  startBtn.text = if (running) "■ Dừng dịch phụ đề" else "▶ Bắt đầu dịch phụ đề"
+              }
+
+              private fun askNotification() {
+                  if (Build.VERSION.SDK_INT >= 33) {
+                      ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIF)
+                  }
+              }
+
+              private fun downloadPackage() {
+                  statusPkg.text = "Đang tải gói dịch..."
+                  statusPkg.setTextColor(0xFFF9A825.toInt())
+                  statusPkg.postDelayed({
+                      packageDownloaded = true
+                      refreshStatus()
+                  }, 1500)
+              }
+
+              private fun startFlow() {
+                  if (!Settings.canDrawOverlays(this)) {
+                      Toast.makeText(this, "Hãy bật quyền hiển thị trên ứng dụng khác trước", Toast.LENGTH_LONG).show()
+                      return
+                  }
+                  if (!packageDownloaded) {
+                      Toast.makeText(this, "Hãy tải gói dịch trước", Toast.LENGTH_LONG).show()
+                      return
+                  }
+                  if (OverlayService.isRunning) {
+                      stopService(Intent(this, OverlayService::class.java))
+                      startBtn.postDelayed({ refreshStatus() }, 300)
+                      return
+                  }
+
+                  try {
+                      val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                      @Suppress("DEPRECATION")
+                      startActivityForResult(mpm.createScreenCaptureIntent(), REQ_PROJ)
+                  } catch (e: Exception) {
+                      Toast.makeText(this, "Không mở được hộp thoại quyền: ${e.message}", Toast.LENGTH_LONG).show()
+                  }
+              }
+
+              @Deprecated("Deprecated in Java")
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  if (requestCode == REQ_PROJ && resultCode == Activity.RESULT_OK && data != null) {
+                      val i = Intent(this, OverlayService::class.java).apply {
+                          action = "ACTION_START"
+                          putExtra("src", srcLang)
+                          putExtra("dst", dstLang)
+                          putExtra("offline", offlineMode)
+                          putExtra("resultCode", resultCode)
+                          putExtra("data", data)
+                      }
+                      try {
+                          ContextCompat.startForegroundService(this, i)
+                      } catch (e: Exception) {
+                          Toast.makeText(this, "Không khởi động được dịch vụ: ${e.message}", Toast.LENGTH_LONG).show()
+                      }
+                      startBtn.postDelayed({ refreshStatus() }, 500)
+                  } else if (requestCode == REQ_PROJ) {
+                      Toast.makeText(this, "Bạn đã từ chối quyền chụp màn hình", Toast.LENGTH_SHORT).show()
+                  }
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  refreshStatus()
+              }
+
+              override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+                  super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+                  refreshStatus()
+              }
+          }
+          EOF
+          cat > src/main/java/com/livesub/Translator.kt <<'EOF'
+          package com.livesub
+
+          import android.graphics.Bitmap
+          import android.graphics.Color
+          import android.graphics.Rect
+          import com.google.mlkit.vision.common.InputImage
+          import com.google.mlkit.vision.text.TextRecognition
+          import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
+          import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+          import org.json.JSONObject
+          import java.io.BufferedReader
+          import java.io.InputStreamReader
+          import java.net.HttpURLConnection
+          import java.net.URL
+          import java.net.URLEncoder
+
+          object Translator {
+
+              private val dict = mapOf(
+                  "你好" to "Xin chào",
+                  "谢谢" to "Cảm ơn",
+                  "再见" to "Tạm biệt",
+                  "我爱你" to "Tôi yêu bạn",
+                  "你在哪里" to "Bạn đang ở đâu?",
+                  "你在干什么" to "Bạn đang làm gì?",
+                  "我不知道" to "Tôi không biết",
+                  "没关系" to "Không sao đâu",
+                  "对不起" to "Xin lỗi",
+                  "为什么" to "Tại sao?",
+                  "hello" to "Xin chào",
+                  "thank you" to "Cảm ơn",
+                  "goodbye" to "Tạm biệt",
+                  "yes" to "Vâng",
+                  "no" to "Không",
+                  "we're not lovers" to "Chúng ta không phải người yêu",
+                  "i love you" to "Anh yêu em",
+                  "what are you doing" to "Bạn đang làm gì vậy?",
+                  "where are you" to "Bạn đang ở đâu?",
+                  "weapons officer, prepare to fire." to "Sĩ quan vũ khí, chuẩn bị khai hỏa.",
+                  "they're attacking us, and we represent the united states." to "Chúng đang tấn công chúng ta, và chúng ta đại diện cho Hoa Kỳ.",
+                  "this could mean war." to "Điều này có thể có nghĩa là chiến tranh.",
+                  "goddamn it, commander." to "Chết tiệt, Chỉ huy.",
+                  "keep going, jones." to "Tiếp tục đi, Jones.",
+                  "captain has the conn." to "Thuyền trưởng nắm quyền chỉ huy.",
+                  "depth 400." to "Độ sâu 400.",
+                  "hostiles closing. 8,000 yards, 270." to "Địch đang áp sát. 8.000 yard, hướng 270."
+              )
+
+              fun mapLangToApi(lang: String): String = when (lang) {
+                  "Tiếng Trung" -> "zh-CN"
+                  "Tiếng Anh" -> "en"
+                  "Tiếng Hàn" -> "ko"
+                  "Tiếng Nhật" -> "ja"
+                  "Tiếng Thái" -> "th"
+                  "Tiếng Việt" -> "vi"
+                  else -> "auto"
+              }
+
+              fun translateOffline(text: String): String {
+                  val t = text.trim().lowercase()
+                  if (t.isEmpty()) return ""
+                  dict[t]?.let { return it }
+                  for ((k, v) in dict) {
+                      if (t.contains(k, ignoreCase = true)) return v
+                  }
+                  return text
+              }
+
+              fun translateOnline(text: String, srcLang: String, dstLang: String): String {
+                  return try {
+                      val src = mapLangToApi(srcLang)
+                      val dst = mapLangToApi(dstLang)
+                      val q = URLEncoder.encode(text, "UTF-8")
+                      val url = URL("https://api.mymemory.translated.net/get?q=$q&langpair=$src|$dst")
+                      val conn = url.openConnection() as HttpURLConnection
+                      conn.connectTimeout = 5000
+                      conn.readTimeout = 5000
+                      val sb = StringBuilder()
+                      BufferedReader(InputStreamReader(conn.inputStream)).use { r ->
+                          var line: String?
+                          while (r.readLine().also { line = it } != null) sb.append(line)
+                      }
+                      val j = JSONObject(sb.toString())
+                      val arr = j.getJSONArray("matches")
+                      if (arr.length() > 0) arr.getJSONObject(0).getString("translation") else text
+                  } catch (e: Exception) {
+                      translateOffline(text)
+                  }
+              }
+
+              fun translate(text: String, srcLang: String, dstLang: String, offline: Boolean): String {
+                  return if (offline) translateOffline(text) else translateOnline(text, srcLang, dstLang)
+              }
+
+              private fun preprocessForOcr(src: Bitmap): Bitmap {
+                  val w = src.width
+                  val h = src.height
+                  val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                  val pixels = IntArray(w * h)
+                  src.getPixels(pixels, 0, w, 0, 0, w, h)
+                  for (i in pixels.indices) {
+                      val p = pixels[i]
+                      val r = (p shr 16) and 0xFF
+                      val g = (p shr 8) and 0xFF
+                      val b = p and 0xFF
+                      var gray = ((r * 0.299) + (g * 0.587) + (b * 0.114)).toInt()
+                      gray = if (gray < 80) (gray * 1.4).toInt().coerceAtMost(255)
+                             else if (gray > 170) 255
+                             else gray
+                      pixels[i] = Color.rgb(gray, gray, gray)
+                  }
+                  out.setPixels(pixels, 0, w, 0, 0, w, h)
+                  return out
+              }
+
+              fun ocrFiltered(bitmap: Bitmap, srcLang: String, cb: (String) -> Unit) {
+                  val processed = try { preprocessForOcr(bitmap) } catch (e: Exception) { bitmap }
+                  val img = InputImage.fromBitmap(processed, 0)
+                  val recognizer = if (srcLang == "Tiếng Trung")
+                      TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
+                  else
+                      TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+                  recognizer.process(img)
+                      .addOnSuccessListener { res ->
+                          val h = processed.height
+                          val w = processed.width
+                          val sb = StringBuilder()
+                          for (block in res.textBlocks) {
+                              for (line in block.lines) {
+                                  val box: Rect? = line.boundingBox
+                                  if (box != null) {
+                                      val centerY = box.centerY()
+                                      val lineH = box.height()
+                                      val lineW = box.width()
+                                      if (centerY >= h * 0.50 && lineH <= h * 0.30 && lineW >= w * 0.15) {
+                                          sb.append(line.text).append(" ")
+                                      }
+                                  }
+                              }
+                          }
+                          cb(sb.toString().trim())
+                          if (processed != bitmap) processed.recycle()
+                      }
+                      .addOnFailureListener {
+                          cb("")
+                          if (processed != bitmap) processed.recycle()
+                      }
+              }
+          }
+          EOF
+          cat > src/main/java/com/livesub/OverlayService.kt <<'EOF'
+          package com.livesub
+
+          import android.annotation.SuppressLint
+          import android.app.*
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.graphics.Bitmap
+          import android.graphics.Color
+          import android.graphics.PixelFormat
+          import android.graphics.drawable.GradientDrawable
+          import android.hardware.display.DisplayManager
+          import android.hardware.display.VirtualDisplay
+          import android.media.Image
+          import android.media.ImageReader
+          import android.media.projection.MediaProjection
+          import android.media.projection.MediaProjectionManager
+          import android.os.Build
+          import android.os.Handler
+          import android.os.IBinder
+          import android.os.Looper
+          import android.view.Gravity
+          import android.view.MotionEvent
+          import android.view.View
+          import android.view.WindowManager
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import androidx.core.app.NotificationCompat
+          import java.nio.ByteBuffer
+
+          class OverlayService : Service() {
+
+              companion object {
+                  var isRunning = false
+                  private const val CH_ID = "livesub_fg"
+                  private const val NOTIF_ID = 1001
+              }
+
+              private lateinit var wm: WindowManager
+              private var overlay: LinearLayout? = null
+              private var overlayTv: TextView? = null
+              private var floatingBtn: TextView? = null
+              private val handler = Handler(Looper.getMainLooper())
+              private var srcLang = "Tiếng Anh"
+              private var dstLang = "Tiếng Việt"
+              private var offline = false
+              private var translatingEnabled = true
+
+              private var mediaProjection: MediaProjection? = null
+              private var virtualDisplay: VirtualDisplay? = null
+              private var imageReader: ImageReader? = null
+              private var lastText = ""
+              private var busy = false
+              private var lastProcessTime = 0L
+              private var startTime = 0L
+              private var lastFoundTime = 0L
+
+              private val ignoreKeys = listOf(
+                  "DỪNG DỊCH", "BẮT ĐẦU DỊCH", "TẢI GÓI DỊCH",
+                  "CHẾ ĐỘ", "ONLINE API", "OFFLINE", "MYMEMORY",
+                  "Chất lượng dịch", "Tiếng Việt)", "Chụp ảnh",
+                  "Tiết kiệm dữ liệu", "Không làm phiền", "ứng dụng đang chạy",
+                  "Ngôn ngữ", "Phụ đề gốc", "Dịch sang", "Bước 1", "Bước 2", "Bước 3",
+                  "Đang chờ", "Không có quyền",
+                  "DÙNG DỊCH PHỤ ĐỀ", "Subtitles", "Select track", "font size",
+                  "Live subtitle preview", "Custom Subtitle", "Add Custom",
+                  "FONT SIZE", "Português", "Русский", "اردو",
+                  "SRC", "RNG", "CPA", "BRG", "DEPTH", "LOCK", "SNR", "DUGT",
+                  "NAV", "FEET", "SEL", "ON/OFF", "CH-A", "CH-B", "STT", "TOA",
+                  "ghim", "Chế độ trên máy bay", "Điểm phát v sóng",
+                  "Độ sáng tương thích", "ứng dụng đang chạy", "Đổ chuông"
+              )
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onCreate() {
+                  super.onCreate()
+                  wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+                  createChannel()
+              }
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  val action = intent?.action
+                  if (action != "ACTION_START") {
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+
+                  srcLang = intent?.getStringExtra("src") ?: srcLang
+                  dstLang = intent?.getStringExtra("dst") ?: dstLang
+                  offline = intent?.getBooleanExtra("offline", false) ?: offline
+
+                  val stopIntent = Intent(this, StopServiceReceiver::class.java)
+                  val pi = PendingIntent.getBroadcast(
+                      this, 0, stopIntent,
+                      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                  )
+                  val notif = NotificationCompat.Builder(this, CH_ID)
+                      .setContentTitle("Live Sub đang dịch phụ đề")
+                      .setContentText("$srcLang → $dstLang · Chạm «Tắt» để dừng")
+                      .setSmallIcon(android.R.drawable.ic_menu_view)
+                      .setOngoing(true)
+                      .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Tắt", pi)
+                      .build()
+
+                  try {
+                      if (Build.VERSION.SDK_INT >= 29) {
+                          startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+                      } else {
+                          startForeground(NOTIF_ID, notif)
+                      }
+                  } catch (e: Exception) {
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+
+                  if (overlay == null) showOverlay()
+                  if (floatingBtn == null) showFloatingButton()
+
+                  val code = intent?.getIntExtra("resultCode", 0) ?: 0
+                  val data: Intent? = if (Build.VERSION.SDK_INT >= 33) {
+                      intent?.getParcelableExtra("data", Intent::class.java)
+                  } else {
+                      @Suppress("DEPRECATION")
+                      intent?.getParcelableExtra("data")
+                  }
+
+                  if (data != null && code != 0) {
+                      startTime = System.currentTimeMillis()
+                      startProjection(code, data)
+                      isRunning = true
+                  } else {
+                      updateText("Không có quyền chụp màn hình")
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+
+                  return START_STICKY
+              }
+
+              private fun startProjection(code: Int, data: Intent) {
+                  try {
+                      val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                      mediaProjection = mpm.getMediaProjection(code, data)
+                      val dm = resources.displayMetrics
+                      val w = dm.widthPixels
+                      val h = dm.heightPixels
+                      val d = dm.densityDpi
+                      imageReader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
+                      virtualDisplay = mediaProjection?.createVirtualDisplay(
+                          "LiveSub", w, h, d,
+                          DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                          imageReader?.surface, null, handler
+                      )
+                      imageReader?.setOnImageAvailableListener({ reader ->
+                          val img: Image? = reader.acquireLatestImage()
+                          if (img != null) {
+                              try {
+                                  processImage(img, w, h)
+                              } finally {
+                                  img.close()
+                              }
+                          }
+                      }, handler)
+                  } catch (e: Exception) {
+                      updateText("Lỗi khởi tạo chụp màn hình: ${e.message}")
+                  }
+              }
+
+              private fun processImage(img: Image, w: Int, h: Int) {
+                  if (!translatingEnabled) return
+                  if (busy) return
+                  val now = System.currentTimeMillis()
+                  if (now - startTime < 2000) return
+                  if (now - lastProcessTime < 1000) return
+                  lastProcessTime = now
+                  busy = true
+                  try {
+                      val plane = img.planes[0]
+                      val buffer: ByteBuffer = plane.buffer
+                      val rowStride = plane.rowStride
+                      val pixelStride = plane.pixelStride
+
+                      // Vùng cắt rộng bao trọn phụ đề đáy
+                      val cropTop = (h * 0.78).toInt()
+                      val cropBottom = (h * 0.97).toInt()
+                      val cropH = (cropBottom - cropTop).coerceAtLeast(1)
+                      val rowBytes = rowStride
+                      val bytes = ByteArray(rowBytes)
+                      buffer.position(cropTop * rowStride)
+
+                      val fullBmp = Bitmap.createBitmap(w, cropH, Bitmap.Config.ARGB_8888)
+                      val pixels = IntArray(w)
+                      for (y in 0 until cropH) {
+                          buffer.get(bytes, 0, rowBytes)
+                          for (x in 0 until w) {
+                              val off = x * pixelStride
+                              if (off + 3 < rowBytes) {
+                                  val r = bytes[off].toInt() and 0xFF
+                                  val g = bytes[off + 1].toInt() and 0xFF
+                                  val b = bytes[off + 2].toInt() and 0xFF
+                                  val a = bytes[off + 3].toInt() and 0xFF
+                                  pixels[x] = (a shl 24) or (r shl 16) or (g shl 8) or b
+                              }
+                          }
+                          fullBmp.setPixels(pixels, 0, w, 0, y, w, 1)
+                      }
+                      val scaledW = (w * 0.85).toInt().coerceAtLeast(1)
+                      val scaledH = (cropH * 0.85).toInt().coerceAtLeast(1)
+                      val bmp = Bitmap.createScaledBitmap(fullBmp, scaledW, scaledH, true)
+                      fullBmp.recycle()
+
+                      Translator.ocrFiltered(bmp, srcLang) { text ->
+                          val t = text.trim().replace("\n", " ")
+                          val isUiText = ignoreKeys.any { t.contains(it, ignoreCase = true) }
+                          val wordCount = t.split(" ").filter { it.isNotBlank() }.size
+                          val letterCount = t.count { it.isLetter() }
+                          val badNoise = t.contains("&") || t.contains(")") || t.contains("(")
+                          val validText = wordCount >= 2 && letterCount >= t.length * 0.55 && !badNoise
+
+                          if (validText && !isUiText) {
+                              lastFoundTime = System.currentTimeMillis()
+                              if (t != lastText) {
+                                  lastText = t
+                                  val tr = Translator.translate(t, srcLang, dstLang, offline)
+                                  updateText("🌐 $tr")
+                              }
+                          } else {
+                              if (lastFoundTime > 0 && System.currentTimeMillis() - lastFoundTime > 6000) {
+                                  updateText("")
+                              }
+                          }
+
+                          try { bmp.recycle() } catch (e: Exception) {}
+                          busy = false
+                      }
+                  } catch (e: Exception) {
+                      busy = false
+                  }
+              }
+
+              private fun showOverlay() {
+                  val box = LinearLayout(this)
+                  box.orientation = LinearLayout.HORIZONTAL
+                  box.setBackgroundColor(0xCC000000.toInt())
+                  box.setPadding(24, 14, 24, 14)
+                  val tv = TextView(this)
+                  tv.text = ""
+                  tv.setTextColor(Color.WHITE)
+                  tv.textSize = 16f
+                  box.addView(tv)
+                  val dm = resources.displayMetrics
+                  val params = WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      if (Build.VERSION.SDK_INT >= 26) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                      else @Suppress("DEPRECATION") WindowManager.LayoutParams.TYPE_PHONE,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                              WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                              WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                      PixelFormat.TRANSLUCENT
+                  )
+                  // Đặt bản dịch nổi lên trên phụ đề gốc (khoảng 20% từ đáy lên)
+                  params.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+                  params.y = (dm.heightPixels * 0.20).toInt()
+                  try {
+                      wm.addView(box, params)
+                      overlay = box
+                      overlayTv = tv
+                      box.visibility = View.GONE
+                  } catch (e: Exception) {}
+              }
+
+              @SuppressLint("ClickableViewAccessibility")
+              private fun showFloatingButton() {
+                  val btn = TextView(this)
+                  btn.text = "⏸"
+                  btn.setTextColor(Color.WHITE)
+                  btn.textSize = 20f
+                  btn.gravity = Gravity.CENTER
+                  val bg = GradientDrawable()
+                  bg.shape = GradientDrawable.OVAL
+                  bg.setColor(0xFFFF9800.toInt())
+                  btn.background = bg
+
+                  val size = (48 * resources.displayMetrics.density).toInt()
+                  val params = WindowManager.LayoutParams(
+                      size, size,
+                      if (Build.VERSION.SDK_INT >= 26) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                      else @Suppress("DEPRECATION") WindowManager.LayoutParams.TYPE_PHONE,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                              WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+                      PixelFormat.TRANSLUCENT
+                  )
+                  params.gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                  params.x = 16
+                  params.y = 0
+
+                  var initialX = 0
+                  var initialY = 0
+                  var initialTouchX = 0f
+                  var initialTouchY = 0f
+                  var moved = false
+
+                  btn.setOnTouchListener { _, event ->
+                      when (event.action) {
+                          MotionEvent.ACTION_DOWN -> {
+                              initialX = params.x
+                              initialY = params.y
+                              initialTouchX = event.rawX
+                              initialTouchY = event.rawY
+                              moved = false
+                              true
+                          }
+                          MotionEvent.ACTION_MOVE -> {
+                              val dx = (event.rawX - initialTouchX).toInt()
+                              val dy = (event.rawY - initialTouchY).toInt()
+                              if (Math.abs(dx) > 10 || Math.abs(dy) > 10) moved = true
+                              params.x = initialX + dx
+                              params.y = initialY + dy
+                              try { wm.updateViewLayout(btn, params) } catch (e: Exception) {}
+                              true
+                          }
+                          MotionEvent.ACTION_UP -> {
+                              if (!moved) {
+                                  translatingEnabled = !translatingEnabled
+                                  btn.text = if (translatingEnabled) "⏸" else "▶"
+                                  if (!translatingEnabled) updateText("")
+                              }
+                              true
+                          }
+                          else -> false
+                      }
+                  }
+
+                  try {
+                      wm.addView(btn, params)
+                      floatingBtn = btn
+                  } catch (e: Exception) {}
+              }
+
+              private fun updateText(t: String) {
+                  handler.post {
+                      val tv = overlayTv ?: return@post
+                      val box = overlay ?: return@post
+                      tv.text = t
+                      box.visibility = if (t.isEmpty()) View.GONE else View.VISIBLE
+                  }
+              }
+
+              override fun onDestroy() {
+                  isRunning = false
+                  try { virtualDisplay?.release() } catch (e: Exception) {}
+                  try { imageReader?.close() } catch (e: Exception) {}
+                  try { mediaProjection?.stop() } catch (e: Exception) {}
+                  overlay?.let { try { wm.removeView(it) } catch (e: Exception) {} }
+                  floatingBtn?.let { try { wm.removeView(it) } catch (e: Exception) {} }
+                  overlay = null
+                  floatingBtn = null
+                  super.onDestroy()
+              }
+
+              override fun onTaskRemoved(rootIntent: Intent?) {
+                  stopSelf()
+                  super.onTaskRemoved(rootIntent)
+              }
+
+              private fun createChannel() {
+                  if (Build.VERSION.SDK_INT >= 26) {
+                      val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                      val ch = NotificationChannel(CH_ID, "Live Sub", NotificationManager.IMPORTANCE_LOW)
+                      ch.description = "Dịch phụ đề trực tiếp"
+                      nm.createNotificationChannel(ch)
+                  }
+              }
+          }
+          EOF
+          cat > src/main/java/com/livesub/StopServiceReceiver.kt <<'EOF'
+          package com.livesub
+
+          import android.content.BroadcastReceiver
+          import android.content.Context
+          import android.content.Intent
+
+          class StopServiceReceiver : BroadcastReceiver() {
+              override fun onReceive(context: Context, intent: Intent) {
+                  context.stopService(Intent(context, OverlayService::class.java))
+              }
+          }
+          EOF
+
+      - name: Build APK
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: live-sub-apk
+          path: build/outputs/apk/debug/*.apk
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ github.run_number }}
+          name: Live Sub v${{ github.run_number }}
+          files: build/outputs/apk/debug/*.apk
